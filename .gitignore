@@ -4,3 +4,8 @@ __pycache__/
 *.safetensors
 models/
 venv/
+.json
+LICENSE
+mergest.txt
+.safetensors
+.gitattributes
