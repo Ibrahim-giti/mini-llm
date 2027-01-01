@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from config import ModelArgs
+import math
 
 class RMSNorm(nn.Module):
     """
@@ -43,6 +44,62 @@ class FeedForward(nn.Module):
         x = self.down_proj(x)
         return x
 
+class Attention(nn.Module):
+    def __init__(self, args: ModelArgs):
+        super().__init__()
+        self.head_dim = args.head_dim
+        self.n_rep = args.n_heads // args.n_kv_heads      # 2
+        self.q_proj = nn.Linear(args.dim, args.n_heads * args.head_dim, bias=False)
+        self.k_proj = nn.Linear(args.dim, args.n_kv_heads * args.head_dim, bias=False)
+        self.v_proj = nn.Linear(args.dim, args.n_kv_heads * args.head_dim, bias=False)
+        self.o_proj = nn.Linear(args.n_heads * args.head_dim, args.dim, bias=False)
+
+        # Qwen3 normalizes queries and keys per head, which keeps the attention scores stable
+        self.q_norm = RMSNorm(args.head_dim, args.norm_eps)
+        self.k_norm = RMSNorm(args.head_dim, args.norm_eps)
+
+    def forward(self, x, cos, sin):
+        B, T, _ = x.shape            
+
+        # make q, k, v and split them into heads 
+        q = self.q_norm(self.q_proj(x).view(B, T, -1, self.head_dim)).transpose(1, 2) # B, heads, T, 128
+        k = self.k_norm(self.k_proj(x).view(B, T, -1, self.head_dim)).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, -1, self.head_dim).transpose(1, 2)
+
+        # add position information with rope to query and keys only
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
+
+        # let each key/value head serve two query heads
+        k = k.repeat_interleave(self.n_rep, dim=1)
+        v = v.repeat_interleave(self.n_rep, dim=1)
+
+        # compare every query with every key, q times k transposed, divided by the square root of head_dim
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)      # 
+
+        # tokens must not see the future
+        mask = torch.triu(torch.full((T, T), float("-inf")), diagonal=1)
+        weights = F.softmax(scores.float() + mask, dim=-1).type_as(q)
+
+        # collect values and join the heads
+        out = torch.matmul(weights, v)           # weights times v
+        return self.o_proj(out.transpose(1, 2).reshape(B, T, -1))
+
+class Block(nn.Module):
+    def __init__(self, args: ModelArgs):
+        super().__init__()
+        """one layer of the model, attention followed by feed-forward"""
+        # the names match the weight file so the weights load without renaming
+        self.input_layernorm = RMSNorm(args.dim, args.norm_eps)
+        self.self_attn = Attention(args)
+        self.post_attention_layernorm = RMSNorm(args.dim, args.norm_eps)
+        self.feedforward = FeedForward(args)
+
+    def forward(self, x, cos, sin):
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
+        x = x + self.feedforward(self.post_attention_layernorm(x))
+        return x
+    
 
 def precompute_RoPE(args: ModelArgs):
     """ Calculated the cos and sin of the rotation angle for every position and pair."""
