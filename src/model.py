@@ -93,13 +93,13 @@ class Block(nn.Module):
         self.input_layernorm = RMSNorm(args.dim, args.norm_eps)
         self.self_attn = Attention(args)
         self.post_attention_layernorm = RMSNorm(args.dim, args.norm_eps)
-        self.feedforward = FeedForward(args)
+        self.mlp = FeedForward(args)
 
     def forward(self, x, cos, sin):
         x = x + self.self_attn(self.input_layernorm(x), cos, sin)
-        x = x + self.feedforward(self.post_attention_layernorm(x))
+        x = x + self.mlp(self.post_attention_layernorm(x))
         return x
-    
+
 
 def precompute_RoPE(args: ModelArgs):
     """ Calculated the cos and sin of the rotation angle for every position and pair."""
@@ -123,6 +123,34 @@ def precompute_RoPE(args: ModelArgs):
     # shape is (seq_len) outer_product * (head_dim/2) --> (Seq_len, head_dim/2)
     freqs = torch.outer(m, theta)
     return freqs.cos(), freqs.sin()
+
+class Transformer(nn.Module):
+    """full model construction"""
+
+    def __init__(self, args: ModelArgs):
+        super().__init__()
+        # lookup table, one learned vector per token in the vocabulary
+        self.embed_tokens = nn.Embedding(args.vocab_size, args.dim) #
+
+        self.layers = nn.ModuleList([Block(args) for _ in range(args.n_layers)])
+
+        self.norm = RMSNorm(args.dim, args.norm_eps) # final normalization after having passed all inner layers
+
+
+        self.lm_head= nn.Linear(args.dim, args.vocab_size, bias=False) # final linear layer before softmax
+        self.lm_head.weight = self.embed_tokens.weight
+
+        # calculate once and reused by every layer 
+        self.cos, self.sin = precompute_RoPE(args)
+
+    def forward(self, tokens: torch.Tensor):
+        # tokens: (batch, seq_len)
+        T = tokens.shape[1]
+        x = self.embed_tokens(tokens)                   # (batch, seq_len, dim)
+        for layer in self.layers:
+            x = layer(x, self.cos[:T], self.sin[:T])
+
+        return self.lm_head(self.norm(x))         # (batch, seq_len, vocab_size)
 
 def apply_rope(x, cos, sin):
     # x: (batch, heads, seq_len, head_dim)   cos, sin: (seq_len, head_dim/2)
